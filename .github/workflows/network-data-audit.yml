@@ -1,0 +1,74 @@
+name: DNS and hosts freshness
+
+on:
+  schedule:
+    - cron: '0 6 * * *'  # 09:00 Europe/Moscow
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/network-data-audit.yml
+  workflow_dispatch:
+    inputs:
+      check:
+        description: 'Проверка'
+        type: choice
+        default: catalogue
+        options:
+          - catalogue
+          - geohide
+          - site-responses
+  pull_request:
+    paths:
+      - core/dns_data.py
+      - core/service_data.py
+      - core/network_probe.py
+      - core/hosts_settings.py
+      - ui/windows/dns_settings_window.py
+      - ui/windows/service_unlock_window.py
+      - '.service/**'
+      - .github/workflows/network-data-audit.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: network-data-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Check hosts, DNS and verified fallback addresses
+        if: github.event_name != 'workflow_dispatch' || inputs.check == 'catalogue'
+        run: python .service/check_network_data.py --workers 8 --timeout 5 --https --output artifacts/network-audit.json
+      - name: Check GeoHide and Spotify
+        if: github.event_name == 'workflow_dispatch' && inputs.check == 'geohide'
+        run: |
+          mkdir -p artifacts
+          python .service/check_geohide.py --system-only --json artifacts/geohide-report.json
+      - name: Check site responses
+        if: github.event_name == 'workflow_dispatch' && inputs.check == 'site-responses'
+        run: |
+          mkdir -p artifacts
+          python .service/check_site_responses.py --system-only --json artifacts/site-responses.json
+      - name: Add summary
+        if: always()
+        run: |
+          if [ -f artifacts/network-audit.md ]; then
+            cat artifacts/network-audit.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Save audit report
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: network-data-audit
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
