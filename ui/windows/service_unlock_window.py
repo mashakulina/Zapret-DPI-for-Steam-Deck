@@ -2,9 +2,13 @@
 from ui.components.window_navigation import prepare_window_navigation
 import tkinter as tk
 import os
+from pathlib import Path
 import subprocess
 from ui.components.custom_messagebox import show_info, show_error
-from core.service_data import SERVICE_CATEGORIES, PROXY_DOMAINS
+from core.service_data import (
+    LEGACY_SERVICE_DOMAINS, PROXY_DOMAINS, RETIRED_CATALOGUE_DOMAINS, SERVICE_CATEGORIES, iter_host_mappings,
+)
+from core.hosts_settings import hosts_domains, load_selection, render_hosts, selection_path, stage_selection
 from ui.components.button_styler import create_hover_button
 from ui.windows.sudo_password_window import SudoPasswordWindow
 from core.dpi_utils import (
@@ -13,6 +17,18 @@ from core.dpi_utils import (
     set_window_size_to_fit_content,
 )
 from core.tk_scale_lab_helpers import logical_ui_scale, warning_dialog_scale
+
+OTHER_GROUPS = {
+    'DeepL': ('deepl.com',),
+    'ElevenLabs': ('elevenlabs.io', 'elevenreader.io'),
+    'JetBrains': ('jetbrains.com', 'jetbrains.ai'),
+    'Autodesk': ('autodesk.com',),
+    'Proton Mail': ('proton.me', 'protonmail.com'),
+    'Roblox': ('rbxcdn.com',),
+    'Deezer': ('deezer.com',),
+    'Netflix': ('netflix.com',),
+}
+
 
 class ServiceUnlockWindow:
     def __init__(self, parent):
@@ -31,31 +47,37 @@ class ServiceUnlockWindow:
 
         # Загружаем существующие записи
         self.existing_entries = self.load_existing_entries()
+        self.selection_file = selection_path()
+        self.selection_error = None
+        try:
+            miscellaneous = {**self.main_categories.get('Другое', {}),
+                             'Deezer': self.main_categories.get('Музыка', {}).get('Deezer', {})}
+            previously_grouped = [name for name, entries in miscellaneous.items()
+                                  if name in OTHER_GROUPS and self.existing_entries.intersection(entries)]
+            self.saved_choices = load_selection(self.selection_file, previously_grouped=previously_grouped)
+        except (OSError, ValueError) as error:
+            self.saved_choices = None
+            self.selection_error = str(error)
 
 
     def create_all_domains_dict(self):
         """Создает плоский словарь всех доменов с IP"""
-        all_domains = {}
-
-        for category_name, category_content in SERVICE_CATEGORIES.items():
-            if isinstance(category_content, dict):
-                # Если это категория с подкатегориями (chatgpt, gemini и т.д.)
-                if category_name != "other":
-                    # Для обычных категорий (chatgpt, gemini, claude и т.д.)
-                    all_domains.update(category_content)
-                else:
-                    # Для категории "other" - она уже плоский словарь
-                    all_domains.update(category_content)
-
-        return all_domains
+        return PROXY_DOMAINS.copy()
 
     def group_domains_by_main_category(self):
         """Группирует домены по основным категориям"""
+        console_names = {'console.anthropic.com', 'platform.claude.com'}
+        claude = SERVICE_CATEGORIES['claude']
+        other = SERVICE_CATEGORIES['other']
+        grouped = {service: {d: ip for d, ip in other.items()
+                             if any(d == suffix or d.endswith('.' + suffix) for suffix in suffixes)}
+                   for service, suffixes in {**OTHER_GROUPS, 'Supercell': ('supercell.com',)}.items()}
+        grouped_domains = set().union(*(entries.keys() for entries in grouped.values()))
         main_categories = {
             "Искусственный интеллект": {
                 "ChatGPT": SERVICE_CATEGORIES["chatgpt"],
                 "Gemini": SERVICE_CATEGORIES["gemini"],
-                "Claude": SERVICE_CATEGORIES["claude"],
+                "Консоль Anthropic": {d: ip for d, ip in claude.items() if d in console_names},
                 "Copilot": SERVICE_CATEGORIES["copilot"],
                 "Grok": SERVICE_CATEGORIES["grok"],
             },
@@ -69,15 +91,30 @@ class ServiceUnlockWindow:
             "Музыка": {
                 "Spotify": SERVICE_CATEGORIES["spotify"],
                 "SoundCloud": SERVICE_CATEGORIES["soundcloud"],
+                "Deezer": grouped['Deezer'],
             },
             "Торрент": {
                 "Rutracker": SERVICE_CATEGORIES["rutracker"],
                 "Rutor": SERVICE_CATEGORIES["rutor"],
             },
+            "Продуктивность": {
+                "Notion": SERVICE_CATEGORIES["notion"],
+            },
             "Discord": SERVICE_CATEGORIES["discord"],
-            "Другое": SERVICE_CATEGORIES["other"]
+            "Другое": {
+                "Supercell": grouped['Supercell'],
+                **{name: grouped[name] for name in OTHER_GROUPS if name != 'Deezer'},
+                "Другое": {d: ip for d, ip in other.items() if d not in grouped_domains},
+            },
         }
-        return main_categories
+        # Empty retired categories remain in the data API for compatibility, but are not selectable.
+        filtered = {}
+        for name, content in main_categories.items():
+            if name != 'Discord':
+                content = {service: domains for service, domains in content.items() if domains}
+            if content:
+                filtered[name] = content
+        return filtered
 
     def load_existing_entries(self):
         """Загружает существующие записи из файла /etc/hosts"""
@@ -85,17 +122,16 @@ class ServiceUnlockWindow:
         try:
             if os.path.exists(self.hosts_file):
                 with open(self.hosts_file, 'r', encoding='utf-8') as f:
-                    for line in f:
-                        line = line.strip()
-                        if line and not line.startswith('#'):
-                            parts = line.split()
-                            if len(parts) >= 2:
-                                domain = parts[1]
-                                if domain in self.all_domains:  # Используем self.all_domains
-                                    existing_entries.add(domain)
+                    existing_entries = hosts_domains(f.read()) & self.all_domains.keys()
         except Exception as e:
             print(f"Ошибка чтения файла hosts: {e}")
         return existing_entries
+
+    def service_is_selected(self, name, domains):
+        stored = getattr(self, 'saved_choices', None)
+        if stored is not None:
+            return name in stored
+        return any(domain in self.existing_entries for domain in domains)
 
     def create_hover_button(self, parent, text, command, **kwargs):
         """Создает кнопку в стиле главного меню с эффектом наведения"""
@@ -119,8 +155,7 @@ class ServiceUnlockWindow:
         """Создает фрейм для основной категории"""
         frame = tk.Frame(parent, bg='#182030', padx=10, pady=0)
 
-        # Проверяем, является ли категория "Другое" (без вложенных списков)
-        is_other_category = category_name in ["Другое", "Discord"]
+        is_other_category = category_name == "Discord"
 
         # Фрейм для заголовка и чекбокса категории
         header_frame = tk.Frame(frame, bg='#182030')
@@ -129,7 +164,7 @@ class ServiceUnlockWindow:
         # Подсчитываем сколько доменов уже выбрано для всей категории
         all_domains = []
         if is_other_category:
-            # Для категории "Другое" берем домены напрямую
+            # В плоской категории домены перечислены напрямую.
             all_domains = list(category_content.keys())
             spacer = tk.Label(
                 header_frame,
@@ -148,10 +183,17 @@ class ServiceUnlockWindow:
         selected_count = sum(1 for domain in all_domains if domain in self.existing_entries)
         total_count = len(all_domains)
 
-        # Переменная для чекбокса основной категории
-        category_var = tk.BooleanVar(value=selected_count == total_count)
+        # При расширении каталога сохраняем ранее включённые сервисы.
+        if is_other_category:
+            category_selected = self.service_is_selected(category_name, all_domains)
+        else:
+            services = [(name, domains) for name, domains in category_content.items() if domains]
+            category_selected = bool(services) and all(
+                self.service_is_selected(name, domains) for name, domains in services
+            )
+        category_var = tk.BooleanVar(value=category_selected)
 
-        # Только для НЕ "Другое" создаем кнопку раскрытия
+        # Кнопка раскрытия нужна для вложенных сервисов.
         if not is_other_category:
             # Фрейм для содержимого (изначально скрыт)
             content_frame = tk.Frame(frame, bg='#182030')
@@ -221,7 +263,7 @@ class ServiceUnlockWindow:
                 subcategory_frame = self.create_subcategory_checkbox(content_frame, category_name, subcategory_name, domains_dict)
                 subcategory_frame.pack(fill=tk.X, pady=(5, 0), padx=(30, 0))
         else:
-            # Для категории "Другое" создаем один чекбокс для всей категории
+            # Для плоской категории достаточно одной галочки.
             self.service_vars[category_name]['selected'] = selected_count
 
         return frame
@@ -235,7 +277,8 @@ class ServiceUnlockWindow:
         total_count = len(domains)
 
         # Переменная для чекбокса подкатегории
-        subcategory_var = tk.BooleanVar(value=selected_count == total_count)
+        enabled = self.service_is_selected(subcategory_name, domains)
+        subcategory_var = tk.BooleanVar(value=enabled)
 
         # Сохраняем переменную в структуре данных
         self.service_vars[category_name]['subcategories'][subcategory_name]['var'] = subcategory_var
@@ -243,7 +286,7 @@ class ServiceUnlockWindow:
         # Чекбокс подкатегории (сервиса)
         subcategory_check = tk.Checkbutton(
             frame,
-            text=subcategory_name,
+            text="Остальные записи" if subcategory_name == "Другое" else subcategory_name,
             variable=subcategory_var,
             font=self._font("Arial", 11),
             fg='#34c759',
@@ -268,7 +311,8 @@ class ServiceUnlockWindow:
         sub_count_label.pack(side=tk.LEFT, padx=(5, 0))
 
         # Сохраняем ссылку на метку
-        self.service_vars[category_name]['subcategories'][subcategory_name]['count_label'] = sub_count_label
+        entry = self.service_vars[category_name]['subcategories'][subcategory_name]
+        entry['count_label'] = sub_count_label
 
         return frame
 
@@ -288,7 +332,7 @@ class ServiceUnlockWindow:
             state = category_info['var'].get()
 
             if is_other:
-                # Для категории "Другое" просто обновляем счетчик
+                # Для плоской категории обновляем только счётчик.
                 selected_count = len(category_info['all_domains']) if state else 0
                 category_info['count_label'].config(text=f"({selected_count}/{len(category_info['all_domains'])})")
                 category_info['selected'] = selected_count
@@ -331,11 +375,12 @@ class ServiceUnlockWindow:
 
             category_info['count_label'].config(text=f"({total_selected}/{total_domains})")
 
-            # Обновляем состояние чекбокса категории
-            if total_selected == 0:
-                category_info['var'].set(False)
-            elif total_selected == total_domains:
-                category_info['var'].set(True)
+            # Галочка отражает выбор услуг, а счётчик — количество их записей.
+            services = [service for service in category_info['subcategories'].values()
+                        if service['domains']]
+            category_info['var'].set(
+                bool(services) and all(service['var'].get() for service in services)
+            )
 
     def select_all(self):
         """Выбирает все сервисы и домены"""
@@ -349,44 +394,38 @@ class ServiceUnlockWindow:
             category_info['var'].set(False)
             self.toggle_category_content(category_name, category_info['is_other'], None)
 
+    def collect_selection(self):
+        choices = set()
+        addresses = {}
+        for name, category in self.service_vars.items():
+            if category['is_other']:
+                services = [(name, category, category['all_domains'])]
+            else:
+                services = [(name, service, service['domains'])
+                            for name, service in category['subcategories'].items()]
+            for name, service, domains in services:
+                if service['var'].get() and domains:
+                    choices.add(name)
+                    addresses.update((d, self.all_domains[d]) for d in domains if d in self.all_domains)
+        return choices, addresses
+
     def save_to_hosts(self):
-        """Сохраняет выбранные сервисы в файл /etc/hosts"""
-        try:
-            # Собираем выбранные домены
-            selected_entries = []
-            selected_domains = set()
+        if getattr(self, 'selection_error', None):
+            show_error(self.window, 'Выбор сервисов', self.selection_error)
+            return
+        self.confirm_save(*self.collect_selection())
 
-            for category_name, category_info in self.service_vars.items():
-                if category_info['is_other']:
-                    # Для категории "Другое"
-                    if category_info['var'].get():
-                        for domain in category_info['all_domains']:
-                            ip = self.all_domains.get(domain)  # Используем self.all_domains
-                            if ip:
-                                selected_entries.append(f"{ip} {domain}")
-                                selected_domains.add(domain)
-                else:
-                    # Для категорий с подкатегориями
-                    for subcategory_name, subcategory_info in category_info['subcategories'].items():
-                        if subcategory_info['var'].get():
-                            for domain in subcategory_info['domains']:
-                                ip = self.all_domains.get(domain)  # Используем self.all_domains
-                                if ip:
-                                    selected_entries.append(f"{ip} {domain}")
-                                    selected_domains.add(domain)
+    def confirm_save(self, choices, addresses, *, expected=None):
+        entries = [f'{ip} {domain}' for domain, ip in iter_host_mappings(addresses)]
 
-            # Всегда показываем окно ввода пароля
-            def on_password_valid(password):
-                self.save_hosts_with_password(password, selected_entries, selected_domains)
+        def on_password_valid(password):
+            self.save_hosts_with_password(password, entries, set(addresses), choices=choices, expected=expected)
 
-            password_window = SudoPasswordWindow(self.window, on_password_valid=on_password_valid)
-            password_window.run()
+        SudoPasswordWindow(self.window, on_password_valid=on_password_valid).run()
 
-        except Exception as e:
-            show_error(self.window, "Ошибка", f"Не удалось сохранить файл hosts: {e}")
-
-    def save_hosts_with_password(self, password, selected_entries, selected_domains):
+    def save_hosts_with_password(self, password, selected_entries, selected_domains, *, choices=None, expected=None):
         """Сохраняет файл hosts с использованием введенного пароля"""
+        staged = None
         try:
             import subprocess
             import tempfile
@@ -399,77 +438,23 @@ class ServiceUnlockWindow:
                 stderr=subprocess.PIPE,
                 text=True
             )
-            stdout, stderr = read_process.communicate(input=password + '\n')
+            original, stderr = read_process.communicate(input=password + '\n')
 
             if read_process.returncode != 0:
                 show_error(self.window, "Ошибка", f"Не удалось прочитать файл hosts:\n{stderr}")
                 return
+            if expected is not None and original != expected:
+                show_error(self.window, 'Изменился hosts', 'Файл изменился после проверки. Проверьте выбор заново.')
+                return
 
-            existing_lines = stdout.splitlines(keepends=True) if stdout else []
-
-            # 2. Обрабатываем содержимое - УДАЛЯЕМ ВСЕ наши старые записи
-            new_lines = []
-            service_domains = set(self.all_domains.keys())  # Используем self.all_domains
-
-            # Флаг, чтобы знать, был ли наш раздел в файле
-            our_section_exists = False
-            section_start_index = -1
-
-            for line in existing_lines:
-                # Проверяем, не начинается ли строка с комментария нашего раздела
-                line_stripped = line.strip()
-
-                if "Разблокировка сервисов (добавлено Zapret_DPI_Manager)" in line:
-                    our_section_exists = True
-                    section_start_index = len(new_lines)
-                    # Оставляем заголовок раздела, но будем заменять содержимое
-                    new_lines.append("# Разблокировка сервисов (добавлено Zapret_DPI_Manager)\n")
-                    continue
-
-                # Если это наша запись (домен из наших сервисов), пропускаем ее
-                if line_stripped and not line_stripped.startswith('#'):
-                    parts = line_stripped.split()
-                    if len(parts) >= 2:
-                        domain = parts[1]
-                        if domain in service_domains:  # Используем service_domains из self.all_domains
-                            continue  # Пропускаем эту строку
-
-                # Сохраняем все остальные строки
-                new_lines.append(line)
-
-            # 3. Если у нас есть выбранные записи, добавляем их
-            if selected_entries:
-                if not our_section_exists:
-                    # Добавляем новый раздел в конец
-                    new_lines.append("\n# Разблокировка сервисов (добавлено Zapret_DPI_Manager)\n")
-                    for entry in sorted(selected_entries):
-                        new_lines.append(f"{entry}\n")
-                else:
-                    # Заменяем содержимое существующего раздела
-                    # Находим где заканчивается наш раздел (первые не-комментарии после заголовка)
-                    after_section_index = section_start_index + 1
-                    while (after_section_index < len(new_lines) and
-                        new_lines[after_section_index].strip() and
-                        not new_lines[after_section_index].startswith('#')):
-                        # Удаляем старые записи из раздела
-                        new_lines.pop(after_section_index)
-
-                    # Вставляем новые записи
-                    for entry in sorted(selected_entries):
-                        new_lines.insert(after_section_index, f"{entry}\n")
-                        after_section_index += 1
-            else:
-                # Если ничего не выбрано, удаляем весь наш раздел
-                if our_section_exists:
-                    # Удаляем заголовок раздела
-                    new_lines.pop(section_start_index)
-                    # Удаляем пустые строки после раздела, если есть
-                    if section_start_index < len(new_lines) and not new_lines[section_start_index].strip():
-                        new_lines.pop(section_start_index)
+            content = render_hosts(original, set(self.all_domains) | set(LEGACY_SERVICE_DOMAINS) | selected_domains,
+                                   selected_entries, retired_domains=RETIRED_CATALOGUE_DOMAINS)
+            if choices is not None:
+                staged = stage_selection(self.selection_file, choices)
 
             # 4. Создаем временный файл
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', delete=False) as temp_file:
-                temp_file.writelines(new_lines)
+                temp_file.write(content)
                 temp_path = temp_file.name
 
             try:
@@ -481,9 +466,21 @@ class ServiceUnlockWindow:
                     stderr=subprocess.PIPE,
                     text=True
                 )
-                stdout, stderr = write_process.communicate(input=password + '\n')
+                _, stderr = write_process.communicate(input=password + '\n')
 
                 if write_process.returncode == 0:
+                    if staged is not None:
+                        try:
+                            staged.replace(self.selection_file)
+                        except OSError:
+                            if Path(self.hosts_file).read_text(encoding='utf-8') == content:
+                                Path(temp_path).write_text(original, encoding='utf-8')
+                                rollback = subprocess.run(['sudo', '-S', 'cp', temp_path, self.hosts_file],
+                                                          input=password + '\n', capture_output=True, text=True)
+                                if rollback.returncode:
+                                    raise RuntimeError('Не сохранился выбор и не удалось вернуть прежний hosts.')
+                            raise
+                        self.saved_choices = choices
                     # Обновляем кеш существующих записей
                     self.existing_entries = selected_domains
 
@@ -524,31 +521,34 @@ class ServiceUnlockWindow:
 
         except Exception as e:
             show_error(self.window, "Ошибка", f"Ошибка при сохранении: {e}")
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
 
     def update_dns_cache(self):
         """Обновляет DNS кеш системы"""
         try:
             # Для Linux систем (systemd-resolved)
             if os.path.exists('/run/systemd/system'):
-                result = subprocess.run(['systemd-resolve', '--flush-caches'],
-                                     capture_output=True, text=True)
+                result = subprocess.run(['resolvectl', 'flush-caches'],
+                                     capture_output=True, text=True, timeout=10)
                 if result.returncode == 0:
                     show_info(
                         self.window,
                         "Информация",
-                        "DNS кеш обновлен. Изменения вступят в силу немедленно.",
+                        "Системный DNS кеш обновлён. Перезапустите браузер или приложение сервиса.",
                     )
                     return
 
             # Для систем с nscd
             if os.path.exists('/etc/nscd.conf'):
                 result = subprocess.run(['nscd', '-i', 'hosts'],
-                                     capture_output=True, text=True)
+                                     capture_output=True, text=True, timeout=10)
                 if result.returncode == 0:
                     show_info(
                         self.window,
                         "Информация",
-                        "DNS кеш обновлен. Изменения вступят в силу немедленно.",
+                        "Системный DNS кеш обновлён. Перезапустите браузер или приложение сервиса.",
                     )
                     return
 
@@ -596,11 +596,7 @@ class ServiceUnlockWindow:
         # Описание
         desc_label = tk.Label(
             main_frame,
-            text=(
-                "Выберите категории сервисов для разблокировки. "
-                "Разверните категорию, чтобы увидеть отдельные сервисы. "
-                "Записи будут добавлены в файл /etc/hosts."
-            ),
+            text="Разверните категории и отметьте нужные сервисы.",
             font=self._font("Arial", 10),
             fg='#8e8e93',
             bg='#182030',
@@ -611,7 +607,7 @@ class ServiceUnlockWindow:
 
         desc_hint_label = tk.Label(
             main_frame,
-            text="После добавления перезагрузите браузер",
+            text="После изменения hosts откройте сайт заново",
             font=self._font("Arial", 10),
             fg='#ff9500',
             bg='#182030',

@@ -2,7 +2,13 @@
 from ui.components.window_navigation import prepare_window_navigation
 import tkinter as tk
 import subprocess
+import ipaddress
+import configparser
 import re
+import socket
+import struct
+from core.dns_data import DNS_SERVERS
+from core.network_probe import query_dot
 from ui.components.custom_messagebox import show_info, show_error, ask_yesno
 from ui.components.button_styler import create_hover_button
 from ui.windows.sudo_password_window import SudoPasswordWindow
@@ -13,19 +19,7 @@ class DNSSettingsWindow:
         self.parent = parent
         self.window = None
 
-        # DNS серверы
-        self.dns_servers = {
-            "Автоматический": "",
-            "Cloudflare": "1.1.1.1 1.0.0.1",
-            "Google": "8.8.8.8 8.8.4.4",
-            "Dns.SB": "185.222.222.222 45.11.45.11",
-            "Quad9": "9.9.9.9 149.112.112.112",
-            "AdGuard": "94.140.14.14 94.140.15.15",
-            "Xbox DNS": "111.88.96.50 111.88.96.51",
-            "GeoHide DNS": "45.155.204.190 37.230.192.51",
-            "DNS Mafioznik.xyz": "103.27.157.38 103.27.157.100",
-            "Comss DNS": "83.220.169.155 212.109.195.93"
-        }
+        self.dns_servers = dict(DNS_SERVERS)
 
         # Переменные для чекбоксов
         self.dns_vars = {}
@@ -38,291 +32,156 @@ class DNSSettingsWindow:
 
         # Текущее активное подключение
         self.active_connection = None
+        self.active_uuid = None
+        self.active_device = None
 
     def create_hover_button(self, parent, text, command, **kwargs):
         """Создает кнопку в стиле главного меню с эффектом наведения"""
         return create_hover_button(parent, text, command, **kwargs)
 
     def find_active_wifi(self):
-        """Найти активное Wi-Fi подключение"""
+        """Выбрать основное физическое подключение; VPN и loopback не изменяем."""
+        self.active_connection = self.active_uuid = self.active_device = None
         try:
-            # Способ 1: Ищем подключение, связанное с wlan0
             result = subprocess.run(
-                ['nmcli', '-t', '-f', 'NAME,DEVICE', 'connection', 'show', '--active'],
-                capture_output=True,
-                text=True
+                ['nmcli', '-t', '--escape', 'no', '-f', 'UUID,TYPE,DEVICE',
+                 'connection', 'show', '--active'],
+                capture_output=True, text=True, timeout=10, check=True,
             )
-
-            if result.returncode == 0:
-                lines = result.stdout.strip().split('\n')
-                for line in lines:
-                    if ':wlan0' in line:
-                        self.active_connection = line.split(':')[0]
-                        return self.active_connection
-
-                # Способ 2: Если не нашли, берем первое активное
-                if lines and lines[0]:
-                    self.active_connection = lines[0].split(':')[0]
-                    return self.active_connection
-
-            return None
-
-        except Exception as e:
-            print(f"Ошибка поиска активного подключения: {e}")
+            candidates = []
+            for line in result.stdout.splitlines():
+                parts = line.split(':', 2)
+                if len(parts) != 3 or parts[1] not in ('802-11-wireless', '802-3-ethernet'):
+                    continue
+                uuid, _, device = parts
+                default = subprocess.run(
+                    ['nmcli', '-g', 'GENERAL.DEFAULT', 'connection', 'show', 'uuid', uuid],
+                    capture_output=True, text=True, timeout=10, check=True,
+                )
+                candidates.append((default.stdout.strip() == 'yes', uuid, device))
+            if not candidates:
+                return None
+            _, uuid, device = max(candidates, key=lambda item: item[0])
+            name = subprocess.run(
+                ['nmcli', '--escape', 'no', '-g', 'connection.id', 'connection', 'show', 'uuid', uuid],
+                capture_output=True, text=True, timeout=10, check=True,
+            )
+            self.active_uuid, self.active_device = uuid, device
+            self.active_connection = name.stdout.strip()
+            return self.active_connection
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"Ошибка поиска активного подключения: {error}")
             return None
 
     def get_current_dns_settings(self):
-        """Получить текущие настройки DNS из resolvectl"""
+        """DHCP определяется по профилю NM, а не по флагу DefaultRoute resolved."""
+        if not self.active_uuid and not self.find_active_wifi():
+            return None
         try:
             result = subprocess.run(
-                ['resolvectl', 'status', 'wlan0'],
-                capture_output=True,
-                text=True
+                ['nmcli', '--escape', 'no', '-g',
+                 'ipv4.dns,ipv6.dns,ipv4.ignore-auto-dns,ipv6.ignore-auto-dns,connection.dns-over-tls',
+                 'connection', 'show', 'uuid', self.active_uuid],
+                capture_output=True, text=True, timeout=10, check=True,
             )
-
-            if result.returncode == 0:
-                output = result.stdout
-                dns_servers = []
-
-                # Ищем строки с DNS серверами
-                for line in output.split('\n'):
-                    line = line.strip()
-                    if 'DNS Servers:' in line:
-                        # Извлекаем DNS серверы
-                        parts = line.split(':', 1)
-                        if len(parts) > 1:
-                            servers = parts[1].strip()
-                            if servers:
-                                dns_servers = servers.split()
-                                break
-
-                # Формируем строку как в нашем формате (например: "8.8.8.8 8.8.4.4")
-                current_dns = ' '.join(dns_servers) if dns_servers else ''
-
-                # Проверяем, использует ли система автоматические DNS
-                is_auto_dns = False
-                for line in output.split('\n'):
-                    if 'Protocols:' in line and '+DefaultRoute' in line:
-                        is_auto_dns = True
-                        break
-
-                return {
-                    'current_dns': current_dns,
-                    'is_auto_dns': is_auto_dns
-                }
-
-        except Exception as e:
-            print(f"Ошибка получения настроек DNS: {e}")
-
-        return None
+            dns4, dns6, ignore4, ignore6, tls = result.stdout.splitlines()
+            encrypted = tls in ('yes', '2', '2 (yes)')
+            servers = (dns4 + ' ' + dns6).replace(',', ' ').split()
+            return {'current_dns': ' '.join(servers),
+                    'is_auto_dns': not servers and ignore4 == ignore6 == 'no' and not encrypted,
+                    'dns_over_tls': encrypted}
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Ошибка получения настроек DNS: {error}")
+            return None
 
     def validate_ip_address(self, ip_str):
-        """Проверяет корректность IP адреса"""
         if not ip_str:
-            return True, ""  # Пустая строка допустима для дополнительного DNS
-
-        # Паттерн для IPv4
-        ipv4_pattern = r'^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$'
-
-        if re.match(ipv4_pattern, ip_str):
             return True, ""
-        else:
+        try:
+            ipaddress.ip_address(ip_str)
+            return True, ""
+        except ValueError:
             return False, "Некорректный формат IP адреса"
 
+    def _apply_profile_dns(self, dns_servers, password, *, tls_hostname=None):
+        if not self.active_uuid:
+            show_error(self.window, "Ошибка", "Не найдено активное подключение")
+            return False
+        try:
+            addresses = [ipaddress.ip_address(ip) for ip in dns_servers.split()]
+            suffix = '#' + tls_hostname if tls_hostname else ''
+            dns4 = ' '.join(str(ip) + suffix for ip in addresses if ip.version == 4)
+            dns6 = ' '.join(str(ip) + suffix for ip in addresses if ip.version == 6)
+            ignore_auto = 'yes' if addresses else 'no'
+            commands = [
+                ['nmcli', 'connection', 'modify', 'uuid', self.active_uuid,
+                 'ipv4.dns', dns4, 'ipv6.dns', dns6,
+                 'ipv4.ignore-auto-dns', ignore_auto, 'ipv6.ignore-auto-dns', ignore_auto,
+                 'connection.dns-over-tls', 'yes' if tls_hostname else ('no' if addresses else 'default')],
+                ['nmcli', 'connection', 'up', 'uuid', self.active_uuid],
+            ]
+            for command in commands:
+                result = subprocess.run(
+                    ['sudo', '-S', '--'] + command, input=password + '\n',
+                    capture_output=True, text=True, timeout=60,
+                )
+                if result.returncode:
+                    show_error(self.window, "Ошибка",
+                               f"Не удалось применить DNS ({command[2]}):\n{result.stderr}")
+                    return False
+            # NM сам передаёт DNS в resolved. Ручной revert после up стирал эти настройки.
+            try:
+                subprocess.run(['resolvectl', 'flush-caches'],
+                               capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return True
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            show_error(self.window, "Ошибка", f"Ошибка применения DNS: {error}")
+            return False
+
+    def set_dot_dns(self, hostname, password):
+        """Use a persistent NM profile with strict TLS and certificate hostname verification."""
+        try:
+            version = subprocess.run(['nmcli', '--version'], capture_output=True, text=True,
+                                     timeout=10, check=True)
+            match = re.search(r'(\d+)\.(\d+)', version.stdout)
+            if not match or tuple(map(int, match.groups())) < (1, 42):
+                raise ValueError('Для DNS-over-TLS нужен NetworkManager 1.42 или новее.')
+            config = subprocess.run(['NetworkManager', '--print-config'], capture_output=True,
+                                    text=True, timeout=10, check=True)
+            parser = configparser.ConfigParser(strict=False)
+            parser.read_string(config.stdout)
+            if parser.get('main', 'dns', fallback='') != 'systemd-resolved':
+                raise ValueError('Для этого пресета требуется DNS backend systemd-resolved в NetworkManager.')
+            subprocess.run(['systemctl', 'is-active', '--quiet', 'systemd-resolved'],
+                           capture_output=True, timeout=10, check=True)
+            # Bootstrap is repeated on each apply; IPs from an old website are not pinned forever.
+            addresses = sorted({item[4][0] for item in socket.getaddrinfo(
+                hostname, 853, family=socket.AF_INET, type=socket.SOCK_STREAM)})
+            if not addresses:
+                raise ValueError(f'Не удалось найти адреса {hostname}')
+            # Confirm a real DNS reply over authenticated TLS before changing the profile.
+            verified = []
+            for address in addresses:
+                try:
+                    reply = query_dot(hostname, address=address)
+                    if reply['rcode'] == 0 and reply['addresses']:
+                        verified.append(address)
+                except (OSError, ValueError, struct.error):
+                    continue
+            if not verified:
+                raise ValueError('DNS-over-TLS не вернул адреса контрольного домена.')
+            return self._apply_profile_dns(' '.join(verified), password, tls_hostname=hostname)
+        except (OSError, ValueError, struct.error, configparser.Error, subprocess.SubprocessError) as error:
+            show_error(self.window, "Ошибка DNS-over-TLS", str(error))
+            return False
 
     def reset_to_auto(self, password):
-        """Сбросить на автоматические DNS с использованием пароля"""
-        if not self.active_connection:
-            show_error(self.window, "Ошибка", "Не найдено активное подключение")
-            return False
-
-        try:
-            # 1. Включить получение DNS от DHCP
-            modify1_cmd = [
-                'sudo', '-S', 'nmcli', 'connection', 'modify',
-                self.active_connection,
-                'ipv4.ignore-auto-dns', 'no',
-                'ipv6.ignore-auto-dns', 'no'
-            ]
-
-            process1 = subprocess.Popen(
-                modify1_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = process1.communicate(input=password + '\n')
-
-            if process1.returncode != 0:
-                show_error(self.window, "Ошибка", f"Не удалось изменить настройки DHCP:\n{stderr}")
-                return False
-
-            # 2. Очистить статические DNS
-            modify2_cmd = [
-                'sudo', '-S', 'nmcli', 'connection', 'modify',
-                self.active_connection, 'ipv4.dns', ''
-            ]
-
-            process2 = subprocess.Popen(
-                modify2_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = process2.communicate(input=password + '\n')
-
-            modify3_cmd = [
-                'sudo', '-S', 'nmcli', 'connection', 'modify',
-                self.active_connection, 'ipv6.dns', ''
-            ]
-
-            process3 = subprocess.Popen(
-                modify3_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = process3.communicate(input=password + '\n')
-
-            # 3. Переподключить
-            down_cmd = ['sudo', '-S', 'nmcli', 'connection', 'down', self.active_connection]
-            down_process = subprocess.Popen(
-                down_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = down_process.communicate(input=password + '\n')
-
-            up_cmd = ['sudo', '-S', 'nmcli', 'connection', 'up', self.active_connection]
-            up_process = subprocess.Popen(
-                up_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = up_process.communicate(input=password + '\n')
-
-            if up_process.returncode != 0:
-                show_error(self.window, "Ошибка", f"Не удалось подключиться:\n{stderr}")
-                return False
-
-            # 4. Сбросить через resolvectl
-            revert_cmd = ['sudo', '-S', 'resolvectl', 'revert', 'wlan0']
-            revert_process = subprocess.Popen(
-                revert_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = revert_process.communicate(input=password + '\n')
-
-            route_cmd = ['sudo', '-S', 'resolvectl', 'default-route', 'wlan0', 'yes']
-            route_process = subprocess.Popen(
-                route_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = route_process.communicate(input=password + '\n')
-
-            return True
-
-        except Exception as e:
-            show_error(self.window, "Ошибка", f"Ошибка при сбросе DNS: {e}")
-            return False
+        return self._apply_profile_dns('', password)
 
     def set_custom_dns(self, dns_servers, password):
-        """Установить кастомные DNS с использованием пароля"""
-        if not self.active_connection:
-            show_error(self.window, "Ошибка", "Не найдено активное подключение")
-            return False
-
-        try:
-            # 1. Установить кастомные DNS через nmcli
-            modify_cmd = [
-                'sudo', '-S', 'nmcli', 'connection', 'modify',
-                self.active_connection,
-                'ipv4.dns', dns_servers,
-                'ipv4.ignore-auto-dns', 'yes'
-            ]
-
-            modify_process = subprocess.Popen(
-                modify_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = modify_process.communicate(input=password + '\n')
-
-            if modify_process.returncode != 0:
-                show_error(self.window, "Ошибка", f"Не удалось установить DNS настройки:\n{stderr}")
-                return False
-
-            # 2. Переподключить соединение
-            down_cmd = ['sudo', '-S', 'nmcli', 'connection', 'down', self.active_connection]
-            down_process = subprocess.Popen(
-                down_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = down_process.communicate(input=password + '\n')
-            # Игнорируем ошибки при отключении (соединение может быть уже отключено)
-
-            # 3. Включить соединение
-            up_cmd = ['sudo', '-S', 'nmcli', 'connection', 'up', self.active_connection]
-            up_process = subprocess.Popen(
-                up_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = up_process.communicate(input=password + '\n')
-
-            if up_process.returncode != 0:
-                show_error(self.window, "Ошибка", f"Не удалось подключиться:\n{stderr}")
-                return False
-
-            # 4. Установить через resolvectl для текущей сессии
-            servers_list = dns_servers.split()
-            resolve_cmd = ['sudo', '-S', 'resolvectl', 'dns', 'wlan0'] + servers_list
-            resolve_process = subprocess.Popen(
-                resolve_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = resolve_process.communicate(input=password + '\n')
-            # Игнорируем ошибки, так как это не критично
-
-            # 5. Отключить автоматический маршрут
-            route_cmd = ['sudo', '-S', 'resolvectl', 'default-route', 'wlan0', 'false']
-            route_process = subprocess.Popen(
-                route_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stdout, stderr = route_process.communicate(input=password + '\n')
-
-            return True
-
-        except Exception as e:
-            show_error(self.window, "Ошибка", f"Ошибка при установке DNS: {e}")
-            return False
+        return self._apply_profile_dns(dns_servers, password)
 
     def on_dns_selected(self, selected_dns):
         """Обработчик выбора DNS"""
@@ -339,7 +198,7 @@ class DNSSettingsWindow:
             show_error(
                 self.window,
                 "Ошибка",
-                "Не найдено активное подключение Wi-Fi. Убедитесь, что Wi-Fi включен.",
+                "Не найдено активное подключение Wi-Fi или Ethernet.",
             )
             return
 
@@ -416,7 +275,8 @@ class DNSSettingsWindow:
 
             def on_password_valid(password):
                 """Callback функция, вызываемая после успешного ввода пароля"""
-                if self.set_custom_dns(dns_servers, password):
+                if (self.set_dot_dns(dns_servers, password) if selected_dns == 'Comss DNS (DoT)'
+                        else self.set_custom_dns(dns_servers, password)):
                     # Показываем сообщение и ждем, пока пользователь нажмет OK
                     show_info(
                         self.window,
@@ -612,8 +472,8 @@ class DNSSettingsWindow:
                             ["Quad9", "AdGuard"])
 
         # Для работы с ИИ
-        self.create_dns_group(inner_frame, "Для работы с ИИ",
-                            ["Xbox DNS", "GeoHide DNS", "DNS Mafioznik.xyz", "Comss DNS"])
+        self.create_dns_group(inner_frame, "Специальные DNS",
+                            ["GeoHide DNS", "Malw DNS", "Comss DNS (DoT)"])
 
         # Пользовательский DNS
         custom_group = tk.Frame(inner_frame, bg='#182030')
@@ -810,41 +670,15 @@ class DNSSettingsWindow:
             entry_widget.config(fg='#8e8e93')
 
     def get_current_dns_servers(self):
-        """Получить текущие DNS серверы из resolvectl"""
-        try:
-            result = subprocess.run(
-                ['resolvectl', 'status', 'wlan0'],
-                capture_output=True,
-                text=True
-            )
-
-            if result.returncode == 0:
-                output = result.stdout
-                print(f"Вывод resolvectl:\n{output}")
-
-                # Ищем строку с DNS серверами
-                for line in output.split('\n'):
-                    line = line.strip()
-                    if line.startswith('DNS Servers:'):
-                        # Извлекаем DNS серверы
-                        parts = line.split(':', 1)
-                        if len(parts) > 1:
-                            servers = parts[1].strip()
-                            print(f"Найдены DNS серверы: '{servers}'")
-                            return servers
-
-            print("DNS серверы не найдены или resolvectl вернул ошибку")
-            return ""  # Пустая строка, если DNS не найдены
-
-        except Exception as e:
-            print(f"Ошибка получения DNS: {e}")
-            return ""
+        settings = self.get_current_dns_settings()
+        return settings['current_dns'] if settings else ''
 
     def load_current_settings(self):
         """Загружает текущие настройки DNS и устанавливает соответствующий чекбокс"""
         try:
             # Получаем текущие DNS серверы
-            current_dns = self.get_current_dns_servers().strip()
+            settings = self.get_current_dns_settings()
+            current_dns = settings['current_dns'] if settings else ''
 
             print(f"Текущие DNS: '{current_dns}'")
 
@@ -857,12 +691,16 @@ class DNSSettingsWindow:
             self.set_entry_text_with_color(self.secondary_entry, self.custom_secondary_var, "")
 
             # Если есть DNS - ищем совпадение с пресетами
-            if current_dns:
+            if settings and settings['is_auto_dns']:
+                self.dns_vars["Автоматический"].set(True)
+            elif current_dns:
                 for dns_name, dns_value in self.dns_servers.items():
                     if dns_name == "Автоматический":
                         continue  # Пропускаем "Автоматический"
 
-                    if dns_value and current_dns == dns_value:
+                    matches_dot = (dns_name == 'Comss DNS (DoT)' and settings['dns_over_tls']
+                                   and all(ip.endswith('#dns.comss.one') for ip in current_dns.split()))
+                    if matches_dot or (dns_value and current_dns == dns_value and not settings['dns_over_tls']):
                         print(f"Найден пресет: {dns_name} = {dns_value}")
                         self.dns_vars[dns_name].set(True)
                         break
